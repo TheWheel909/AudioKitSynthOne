@@ -5,13 +5,19 @@ on:
   workflow_dispatch:
     inputs:
       project_path:
-        description: 'Xcode project/workspace path (blank = auto-detect)'
+        description: 'Project/workspace path (blank = automatic)'
         required: false
         type: string
         default: ''
 
       scheme:
-        description: 'Xcode scheme (blank = auto-detect)'
+        description: 'Xcode scheme (blank = automatic)'
+        required: false
+        type: string
+        default: ''
+
+      app_target:
+        description: 'App product name, without .app (blank = auto)'
         required: false
         type: string
         default: ''
@@ -26,10 +32,40 @@ on:
         default: Release
 
       ipa_name:
-        description: 'Output IPA name (without .ipa)'
+        description: 'Output IPA filename'
         required: true
         type: string
         default: MyApp
+
+      display_name:
+        description: 'Installed app display name (blank = original)'
+        required: false
+        type: string
+        default: ''
+
+      bundle_id:
+        description: 'Custom bundle identifier (blank = original)'
+        required: false
+        type: string
+        default: ''
+
+      app_version:
+        description: 'Marketing version (blank = original)'
+        required: false
+        type: string
+        default: ''
+
+      build_number:
+        description: 'Build number (blank = original)'
+        required: false
+        type: string
+        default: ''
+
+      deployment_target:
+        description: 'Minimum iOS version (blank = original)'
+        required: false
+        type: string
+        default: ''
 
       runner:
         description: 'macOS runner'
@@ -40,6 +76,42 @@ on:
           - macos-15
         default: macos-15-intel
 
+      resolve_packages:
+        description: 'Resolve Swift Package dependencies'
+        required: true
+        type: boolean
+        default: true
+
+      install_cocoapods:
+        description: 'Install CocoaPods dependencies'
+        required: true
+        type: boolean
+        default: false
+
+      install_carthage:
+        description: 'Install Carthage dependencies'
+        required: true
+        type: boolean
+        default: false
+
+      git_submodules:
+        description: 'Initialize Git submodules'
+        required: true
+        type: boolean
+        default: false
+
+      clean_build:
+        description: 'Clean before building'
+        required: true
+        type: boolean
+        default: true
+
+      include_dsyms:
+        description: 'Upload debug symbols'
+        required: true
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -49,38 +121,68 @@ jobs:
     runs-on: ${{ inputs.runner }}
 
     steps:
-      - name: Download source code
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: ${{ inputs.git_submodules }}
 
-      - name: Install Xcode tools
+      - name: Check Xcode environment
         run: |
           xcodebuild -version
           xcode-select -p
+          swift --version
 
-      - name: Find Xcode project
+      - name: Detect Xcode project
         id: project
         env:
           PROJECT_INPUT: ${{ inputs.project_path }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           if [ -n "$PROJECT_INPUT" ]; then
             PROJECT="$PROJECT_INPUT"
           else
-            PROJECT=$(find . -maxdepth 5 \
-              \( -name '*.xcworkspace' -o -name '*.xcodeproj' \) \
-              -not -path '*/Pods/*' \
-              -not -path '*/Carthage/*' \
-              | grep -m1 -E '\.(xcworkspace|xcodeproj)$' || true)
+            mapfile -t PROJECTS < <(
+              find . -maxdepth 7 -type d \
+                \( -name '*.xcworkspace' -o -name '*.xcodeproj' \) \
+                -not -path '*/Pods/*' \
+                -not -path '*/Carthage/*' \
+                -not -path '*/build/*' \
+                | sort
+            )
+
+            if [ "${#PROJECTS[@]}" -eq 0 ]; then
+              echo "::error::No Xcode project or workspace found."
+              exit 1
+            fi
+
+            PROJECT=""
+
+            # Prefer workspaces when available.
+            for ITEM in "${PROJECTS[@]}"; do
+              if [[ "$ITEM" == *.xcworkspace ]]; then
+                PROJECT="$ITEM"
+                break
+              fi
+            done
+
+            if [ -z "$PROJECT" ]; then
+              PROJECT="${PROJECTS[0]}"
+            fi
+
+            if [ "${#PROJECTS[@]}" -gt 1 ]; then
+              echo "Detected Xcode projects:"
+              printf '%s\n' "${PROJECTS[@]}"
+              echo "Selected: $PROJECT"
+            fi
           fi
 
-          if [ -z "$PROJECT" ] || [ ! -e "$PROJECT" ]; then
-            echo "::error::No Xcode project or workspace found."
+          if [ ! -e "$PROJECT" ]; then
+            echo "::error::Project does not exist: $PROJECT"
             exit 1
           fi
 
-          echo "Found: $PROJECT"
           echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
 
           if [[ "$PROJECT" == *.xcworkspace ]]; then
@@ -89,7 +191,50 @@ jobs:
             echo "type=project" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Detect build scheme
+          echo "Selected project: $PROJECT"
+
+      - name: Install CocoaPods
+        if: ${{ inputs.install_cocoapods }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PODFILE=$(find . -name Podfile \
+            -not -path '*/Pods/*' \
+            -not -path '*/Carthage/*' \
+            | head -n 1)
+
+          if [ -z "$PODFILE" ]; then
+            echo "::error::CocoaPods enabled but no Podfile found."
+            exit 1
+          fi
+
+          brew install cocoapods
+
+          cd "$(dirname "$PODFILE")"
+          pod install
+
+      - name: Install Carthage
+        if: ${{ inputs.install_carthage }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CARTFILE=$(find . -name Cartfile \
+            -not -path '*/Carthage/*' \
+            | head -n 1)
+
+          if [ -z "$CARTFILE" ]; then
+            echo "::error::Carthage enabled but no Cartfile found."
+            exit 1
+          fi
+
+          brew install carthage
+
+          cd "$(dirname "$CARTFILE")"
+          carthage bootstrap --use-xcframeworks
+
+      - name: Detect Xcode scheme
         id: scheme
         env:
           PROJECT: ${{ steps.project.outputs.project }}
@@ -97,7 +242,7 @@ jobs:
           SCHEME_INPUT: ${{ inputs.scheme }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           if [ "$PROJECT_TYPE" = "workspace" ]; then
             LIST=$(xcodebuild -list -json -workspace "$PROJECT")
@@ -105,24 +250,30 @@ jobs:
             LIST=$(xcodebuild -list -json -project "$PROJECT")
           fi
 
+          echo "$LIST"
+
           if [ -n "$SCHEME_INPUT" ]; then
             SCHEME="$SCHEME_INPUT"
           else
             SCHEME=$(echo "$LIST" | jq -r '
-              (.workspace.schemes // .project.schemes // [])[0] // empty
+              if .workspace then
+                .workspace.schemes[0] // empty
+              else
+                .project.schemes[0] // empty
+              end
             ')
           fi
 
           if [ -z "$SCHEME" ]; then
-            echo "::error::No Xcode scheme found. Enter one manually."
-            echo "$LIST"
+            echo "::error::No scheme found. Enter one manually."
             exit 1
           fi
 
           echo "Selected scheme: $SCHEME"
           echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
 
-      - name: Resolve dependencies
+      - name: Resolve Swift packages
+        if: ${{ inputs.resolve_packages }}
         env:
           PROJECT: ${{ steps.project.outputs.project }}
           PROJECT_TYPE: ${{ steps.project.outputs.type }}
@@ -136,69 +287,181 @@ jobs:
               -project "$PROJECT" -scheme "$SCHEME"
           fi
 
+      - name: Clean build
+        if: ${{ inputs.clean_build }}
+        env:
+          PROJECT: ${{ steps.project.outputs.project }}
+          PROJECT_TYPE: ${{ steps.project.outputs.type }}
+          SCHEME: ${{ steps.scheme.outputs.scheme }}
+        run: |
+          if [ "$PROJECT_TYPE" = "workspace" ]; then
+            xcodebuild clean \
+              -workspace "$PROJECT" \
+              -scheme "$SCHEME"
+          else
+            xcodebuild clean \
+              -project "$PROJECT" \
+              -scheme "$SCHEME"
+          fi
+
       - name: Build iOS application
         env:
           PROJECT: ${{ steps.project.outputs.project }}
           PROJECT_TYPE: ${{ steps.project.outputs.type }}
           SCHEME: ${{ steps.scheme.outputs.scheme }}
           CONFIGURATION: ${{ inputs.configuration }}
+          DISPLAY_NAME: ${{ inputs.display_name }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          APP_VERSION: ${{ inputs.app_version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          DEPLOYMENT_TARGET: ${{ inputs.deployment_target }}
+        shell: bash
         run: |
+          set -euo pipefail
+
+          mkdir -p build
+          touch build.log
+
+          ARGS=(
+            build
+            -configuration "$CONFIGURATION"
+            -destination 'generic/platform=iOS'
+            -derivedDataPath build
+            CODE_SIGNING_ALLOWED=NO
+            CODE_SIGNING_REQUIRED=NO
+          )
+
           if [ "$PROJECT_TYPE" = "workspace" ]; then
-            xcodebuild build \
-              -workspace "$PROJECT" \
-              -scheme "$SCHEME" \
-              -configuration "$CONFIGURATION" \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO
+            ARGS+=(-workspace "$PROJECT")
           else
-            xcodebuild build \
-              -project "$PROJECT" \
-              -scheme "$SCHEME" \
-              -configuration "$CONFIGURATION" \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath build \
-              CODE_SIGNING_ALLOWED=NO
+            ARGS+=(-project "$PROJECT")
           fi
 
-      - name: Package IPA
+          ARGS+=(-scheme "$SCHEME")
+
+          if [ -n "$DISPLAY_NAME" ]; then
+            ARGS+=("INFOPLIST_KEY_CFBundleDisplayName=$DISPLAY_NAME")
+          fi
+
+          if [ -n "$BUNDLE_ID" ]; then
+            ARGS+=("PRODUCT_BUNDLE_IDENTIFIER=$BUNDLE_ID")
+          fi
+
+          if [ -n "$APP_VERSION" ]; then
+            ARGS+=("MARKETING_VERSION=$APP_VERSION")
+          fi
+
+          if [ -n "$BUILD_NUMBER" ]; then
+            ARGS+=("CURRENT_PROJECT_VERSION=$BUILD_NUMBER")
+          fi
+
+          if [ -n "$DEPLOYMENT_TARGET" ]; then
+            ARGS+=("IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET")
+          fi
+
+          echo "Starting Xcode build..."
+          set +e
+          xcodebuild "${ARGS[@]}" 2>&1 | tee build.log
+          RESULT=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$RESULT" -ne 0 ]; then
+            echo "::error::Xcode build failed. Check build.log."
+            exit "$RESULT"
+          fi
+
+      - name: Package unsigned IPA
+        if: success()
         env:
           CONFIGURATION: ${{ inputs.configuration }}
           IPA_NAME: ${{ inputs.ipa_name }}
+          APP_TARGET: ${{ inputs.app_target }}
         shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
-          PRODUCTS="build/Build/Products/$CONFIGURATION-iphoneos"
+          if [[ ! "$IPA_NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid IPA filename. Use letters, numbers, dots, underscores or hyphens."
+            exit 1
+          fi
+
+          PRODUCTS="build/Build/Products/${CONFIGURATION}-iphoneos"
 
           if [ ! -d "$PRODUCTS" ]; then
-            echo "::error::Build products directory not found."
+            echo "::error::Build products directory not found: $PRODUCTS"
             exit 1
           fi
 
-          APP=$(find "$PRODUCTS" -maxdepth 1 \
-            -type d -name '*.app' | head -n 1)
+          mapfile -t APPS < <(
+            find "$PRODUCTS" -maxdepth 1 -type d -name '*.app' | sort
+          )
+
+          if [ "${#APPS[@]}" -eq 0 ]; then
+            echo "::error::No .app products found."
+            exit 1
+          fi
+
+          APP=""
+
+          if [ -n "$APP_TARGET" ]; then
+            for ITEM in "${APPS[@]}"; do
+              NAME=$(basename "$ITEM" .app)
+              if [ "$NAME" = "$APP_TARGET" ]; then
+                APP="$ITEM"
+                break
+              fi
+            done
+          elif [ "${#APPS[@]}" -eq 1 ]; then
+            APP="${APPS[0]}"
+          else
+            echo "::error::Multiple apps found. Specify app_target."
+            printf '%s\n' "${APPS[@]}"
+            exit 1
+          fi
 
           if [ -z "$APP" ]; then
-            echo "::error::No iOS app found in build products."
+            echo "::error::Requested app target not found."
+            printf '%s\n' "${APPS[@]}"
             exit 1
           fi
 
-          echo "Packaging: $APP"
+          echo "Packaging $APP"
 
-          mkdir -p Payload
+          rm -rf Payload
+          mkdir Payload
           cp -R "$APP" Payload/
 
-          cd .
           ditto -c -k --sequesterRsrc --keepParent \
             Payload "${IPA_NAME}.ipa"
 
-          echo "Created ${IPA_NAME}.ipa"
+          echo "IPA created: ${IPA_NAME}.ipa"
 
-      - name: Upload IPA artifact
+      - name: Package dSYM files
+        if: ${{ success() && inputs.include_dsyms }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          find build/Build/Products \
+            -type d -name '*.dSYM' -print0 \
+            | xargs -0 -r zip -r dSYMs.zip
+
+      - name: Upload IPA
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.ipa_name }}-IPA
           path: ${{ inputs.ipa_name }}.ipa
           if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload build logs and debug symbols
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-Logs-and-Debug-Symbols
+          path: |
+            build.log
+            dSYMs.zip
+          if-no-files-found: ignore
           retention-days: 7
