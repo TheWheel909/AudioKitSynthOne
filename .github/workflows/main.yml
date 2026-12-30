@@ -1,87 +1,196 @@
 
-name: Build iOS IPA
+name: Universal iOS IPA Builder
+
+# ==========================================
+# CHANGE THESE SETTINGS
+# ==========================================
+
+env:
+  IPA_NAME: MyApp
+  PROJECT_PATH: ""
+  SCHEME: ""
+  CONFIGURATION: Release
+
+# ==========================================
+# AUTOMATIC BUILD ON PUSH
+# ==========================================
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
 
 jobs:
   build:
     runs-on: macos-26
 
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      # =====================================
-      # CHANGE THESE SETTINGS
-      # =====================================
-      - name: Build settings
-        run: |
-          echo "PROJECT_PATH=" >> $GITHUB_ENV
-          echo "SCHEME=Sky-Map" >> $GITHUB_ENV
-          echo "CONFIGURATION=Release" >> $GITHUB_ENV
-          echo "IPA_NAME=AudioSynth" >> $GITHUB_ENV
+      - name: Show Xcode version
+        run: xcodebuild -version
 
-      # =====================================
-      # BUILD APP
-      # =====================================
-      - name: Find Xcode project
+      # ==========================================
+      # DETECT XCODE PROJECT
+      # ==========================================
+
+      - name: Detect Xcode project
+        shell: bash
         run: |
           if [ -n "$PROJECT_PATH" ]; then
-            echo "Using $PROJECT_PATH"
+            if [[ "$PROJECT_PATH" == *.xcworkspace ]]; then
+              echo "BUILD_TYPE=workspace" >> "$GITHUB_ENV"
+            else
+              echo "BUILD_TYPE=project" >> "$GITHUB_ENV"
+            fi
+
+            echo "BUILD_PATH=$PROJECT_PATH" >> "$GITHUB_ENV"
+
           else
-            PROJECT=$(find . -maxdepth 3 -name "*.xcodeproj" -print -quit)
-            WORKSPACE=$(find . -maxdepth 3 -name "*.xcworkspace" -print -quit)
+            WORKSPACE=$(find . -maxdepth 4 \
+              -name "*.xcworkspace" \
+              -not -path "*/Pods/*" | head -n 1)
+
+            PROJECT=$(find . -maxdepth 4 \
+              -name "*.xcodeproj" \
+              -not -path "*/Pods/*" | head -n 1)
 
             if [ -n "$WORKSPACE" ]; then
-              echo "BUILD_PROJECT=-workspace $WORKSPACE" >> $GITHUB_ENV
+              echo "BUILD_TYPE=workspace" >> "$GITHUB_ENV"
+              echo "BUILD_PATH=$WORKSPACE" >> "$GITHUB_ENV"
+
             elif [ -n "$PROJECT" ]; then
-              echo "BUILD_PROJECT=-project $PROJECT" >> $GITHUB_ENV
+              echo "BUILD_TYPE=project" >> "$GITHUB_ENV"
+              echo "BUILD_PATH=$PROJECT" >> "$GITHUB_ENV"
+
             else
               echo "No Xcode project or workspace found!"
               exit 1
             fi
           fi
 
-      - name: Build IPA app
+      # ==========================================
+      # DETECT SCHEME
+      # ==========================================
+
+      - name: Detect scheme
+        shell: bash
         run: |
-          if [ -n "$PROJECT_PATH" ]; then
-            if [[ "$PROJECT_PATH" == *.xcworkspace ]]; then
-              BUILD_PROJECT="-workspace $PROJECT_PATH"
-            else
-              BUILD_PROJECT="-project $PROJECT_PATH"
-            fi
+          if [ "$BUILD_TYPE" = "workspace" ]; then
+            LIST=$(xcodebuild -list -workspace "$BUILD_PATH")
+          else
+            LIST=$(xcodebuild -list -project "$BUILD_PATH")
           fi
 
+          echo "$LIST"
+
+          if [ -n "$SCHEME" ]; then
+            SELECTED_SCHEME="$SCHEME"
+          else
+            SELECTED_SCHEME=$(echo "$LIST" |
+              awk '/Schemes:/ {found=1; next} found && NF {
+                gsub(/^[ \t]+/, "")
+                print
+                exit
+              }')
+          fi
+
+          if [ -z "$SELECTED_SCHEME" ]; then
+            echo "Could not detect a scheme!"
+            exit 1
+          fi
+
+          echo "Selected scheme: $SELECTED_SCHEME"
+          echo "BUILD_SCHEME=$SELECTED_SCHEME" >> "$GITHUB_ENV"
+
+      # ==========================================
+      # RESOLVE DEPENDENCIES
+      # ==========================================
+
+      - name: Resolve packages
+        run: |
+          if [ "$BUILD_TYPE" = "workspace" ]; then
+            xcodebuild -resolvePackageDependencies \
+              -workspace "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME"
+          else
+            xcodebuild -resolvePackageDependencies \
+              -project "$BUILD_PATH" \
+              -scheme "$BUILD_SCHEME"
+          fi
+
+      # ==========================================
+      # BUILD APP
+      # ==========================================
+
+      - name: Build iOS app
+        shell: bash
+        run: |
+          if [ "$BUILD_TYPE" = "workspace" ]; then
+            PROJECT_ARG=(-workspace "$BUILD_PATH")
+          else
+            PROJECT_ARG=(-project "$BUILD_PATH")
+          fi
+
+          set -o pipefail
+
           xcodebuild \
-            $BUILD_PROJECT \
-            -scheme "$SCHEME" \
+            "${PROJECT_ARG[@]}" \
+            -scheme "$BUILD_SCHEME" \
             -configuration "$CONFIGURATION" \
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
-            build
+            build | tee build.log
 
-      # =====================================
+      # ==========================================
       # PACKAGE IPA
-      # =====================================
+      # ==========================================
+
       - name: Package IPA
+        shell: bash
         run: |
-          APP=$(find build/Build/Products -name "*.app" -type d | head -n 1)
+          APP=$(find build/Build/Products \
+            -maxdepth 3 \
+            -name "*.app" \
+            -type d | head -n 1)
 
           if [ -z "$APP" ]; then
             echo "No built app found!"
             exit 1
           fi
 
+          echo "Found app: $APP"
+
           mkdir -p Payload
           cp -R "$APP" Payload/
 
-          ditto -c -k --sequesterRsrc --keepParent Payload "$IPA_NAME.ipa"
+          ditto -c -k --sequesterRsrc --keepParent \
+            Payload "${IPA_NAME}.ipa"
+
+          echo "IPA created: ${IPA_NAME}.ipa"
+
+      # ==========================================
+      # UPLOAD IPA
+      # ==========================================
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.ipa_name || 'IPA' }}
-          path: "*.ipa"
+          name: ${{ env.IPA_NAME }}
+          path: ${{ env.IPA_NAME }}.ipa
+          if-no-files-found: error
+
+      # ==========================================
+      # UPLOAD BUILD LOG
+      # ==========================================
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Build-Log
+          path: build.log
+          if-no-files-found: ignore
